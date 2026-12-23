@@ -24,6 +24,8 @@ try{db.exec('ALTER TABLE users ADD COLUMN banned INT DEFAULT 0')}catch(e){}
 try{db.exec('ALTER TABLE users ADD COLUMN prev_until INTEGER DEFAULT 0')}catch(e){}
 try{db.exec('ALTER TABLE users ADD COLUMN username TEXT')}catch(e){}
 try{db.exec('ALTER TABLE users ADD COLUMN hide_contact INT DEFAULT 0')}catch(e){}
+try{db.exec('ALTER TABLE users ADD COLUMN expires INTEGER DEFAULT 0')}catch(e){}
+try{db.exec('ALTER TABLE users ADD COLUMN trial_phone TEXT')}catch(e){}
 db.exec('CREATE UNIQUE INDEX IF NOT EXISTS uname ON users(lower(username))');
 db.prepare("UPDATE users SET username='nova' WHERE id=? AND username IS NULL").run(OWNER);
 try{db.exec('ALTER TABLE users ADD COLUMN tg_id INTEGER')}catch(e){}
@@ -49,7 +51,7 @@ const user=id=>db.prepare('SELECT * FROM users WHERE id=?').get(id);
 const isPrem=u=>u.id===OWNER||u.id===BOT||u.premium_until===-1||u.premium_until>Date.now();
 const pub=u=>u&&({id:u.id,name:u.name,username:u.username||null,verified:u.id===OWNER,premium:isPrem(u),...(u.kind?{kind:u.kind,owner:u.owner_id,count:db.prepare('SELECT COUNT(*) c FROM members WHERE gid=?').get(u.id).c}:{})});
 const selfPub=u=>({...pub(u),premium_until:u.premium_until,via:u.phone?'phone':'google',hide:!!u.hide_contact});
-const contact=u=>u.hide_contact?`🔒 مخفی (${u.phone?'شماره':'اکانت گوگل'}) • ${u.username?'@'+u.username:'بدون یوزرنیم'}`:((u.phone||u.email||'—')+(u.tg_id?' • TG '+u.tg_id:''));
+const contact=u=>!u.hide_contact&&u.trial_phone?u.trial_phone+' (تاییدنشده)':u.hide_contact?`🔒 مخفی (${u.phone?'شماره':'اکانت گوگل'}) • ${u.username?'@'+u.username:'بدون یوزرنیم'}`:((u.phone||u.email||'—')+(u.tg_id?' • TG '+u.tg_id:''));
 function newUser(f){const id=Number(db.prepare(`INSERT INTO users(phone,email,name) VALUES(?,?,?)`).run(f.phone||null,f.email||null,f.name).lastInsertRowid);
  send(BOT,id,'👋 به Nova خوش آمدی!\n📢 کانال رسمی ما (2000) به گفتگوهایت اضافه شد.\n⭐ برای خرید پرمیوم به پیوی Nova (آی‌دی 4455) پیام بده.\n\n'+ADV);return id}
 const peersOf=u=>{const ids=new Set([BOT,OWNER,CHANNEL,u]);db.prepare('SELECT a,b FROM msgs WHERE a=? OR b=?').all(u,u).forEach(m=>ids.add(m.a===u?m.b:m.a));db.prepare('SELECT gid FROM members WHERE uid=?').all(u).forEach(r=>ids.add(r.gid));ids.delete(u);return ids};
@@ -95,6 +97,16 @@ async function tgHandle(m){if(!m||!m.from)return;const id=m.from.id,chat=m.chat.
   return tgApi('sendMessage',{chat_id:chat,text:'✅ شماره‌ات تایید شد. به سایت Nova برگرد.',reply_markup:{remove_keyboard:true}})}}
 async function tgLoop(){if(!process.env.TELEGRAM_BOT_TOKEN)return;let off=0;await tgApi('deleteWebhook',{}).catch(()=>{});
  for(;;){try{const r=await tgApi('getUpdates',{offset:off,timeout:30,allowed_updates:['message']});for(const u of r.result||[]){off=u.update_id+1;await tgHandle(u.message)}}catch(e){await new Promise(x=>setTimeout(x,3000))}}}
+const made=new Map(),expired=u=>u.expires>0&&u.expires<Date.now();
+function tempUser(q,r,name,username,phone,ms){const k=q.ip,m=(made.get(k)||[]).filter(t=>Date.now()-t<36e5);if(m.length>=5)return r.status(429).json({error:'از این اینترنت زیاد حساب ساخته شده؛ یک ساعت دیگر امتحان کن'});
+ db.prepare('UPDATE users SET username=NULL WHERE expires>0 AND expires<?').run(Date.now());
+ if(username&&db.prepare('SELECT 1 FROM users WHERE lower(username)=lower(?)').get(username))return r.status(400).json({error:'این یوزرنیم گرفته شده'});
+ const id=newUser({name});db.prepare('UPDATE users SET username=?,trial_phone=?,expires=? WHERE id=?').run(username,phone,Date.now()+ms,id);m.push(Date.now());made.set(k,m);r.json({token:session(id)})}
+app.post('/api/guest',(q,r)=>tempUser(q,r,'مهمان '+rnd(4),null,null,36e5));
+app.post('/api/trial',(q,r)=>{const p=String(q.body.phone||'').replace(/\D/g,''),n=String(q.body.username||'').trim().replace(/^@/,'');
+ if(!/^\d{11}$/.test(p))return r.status(400).json({error:'شماره باید ۱۱ رقم باشد'});
+ if(!/^[a-zA-Z][a-zA-Z0-9_]{4,19}$/.test(n)||/^(nova|admin|support|bot|official)/i.test(n))return r.status(400).json({error:'یوزرنیم ۵ تا ۲۰ حرف انگلیسی باشد (رزرو نباشد)'});
+ tempUser(q,r,n,n,p,3*DAY)});
 app.get('/health',(q,r)=>r.send('ok'));
 app.post('/api/otp',(q,r)=>{const p=String(q.body.phone||'').replace(/\D/g,'');if(p===OWNER_PHONE)return r.json({ok:true,owner:true});
  if(!process.env.KAVENEGAR_API_KEY&&!process.env.TWILIO_SID)return r.status(400).json({error:'ورود با شماره فقط از طریق تلگرام انجام می‌شود'});if(!/^\d{11}$/.test(p))return r.status(400).json({error:'شماره باید ۱۱ رقم باشد (مثل 09123456789)'});
@@ -110,8 +122,8 @@ app.post('/api/google',async(q,r)=>{try{const t=await gclient.verifyIdToken({idT
  r.json({token:session(id)})}catch(e){r.status(400).json({error:'ورود گوگل ناموفق بود'})}});
 function send(a,b,text,payload){const ts=Date.now(),id=db.prepare('INSERT INTO msgs(a,b,text,payload,ts) VALUES(?,?,?,?,?)').run(a,b,text,payload?JSON.stringify(payload):null,ts).lastInsertRowid;
  const m={id,a,b,text,payload,ts};io.to('u'+a).to('u'+b).emit('msg',m);return m}
-io.use((s,n)=>{const r=db.prepare('SELECT uid FROM sessions WHERE token=?').get(s.handshake.auth.token||'');if(!r||user(r.uid).banned)return n(new Error('auth'));s.uid=r.uid;n()});
-io.on('connection',s=>{const me=()=>user(s.uid);s.join('u'+s.uid);s.emit('me',selfPub(me()));
+io.use((s,n)=>{const r=db.prepare('SELECT uid FROM sessions WHERE token=?').get(s.handshake.auth.token||'');if(!r||user(r.uid).banned||expired(user(r.uid)))return n(new Error('auth'));s.uid=r.uid;n()});
+io.on('connection',s=>{const ex=user(s.uid).expires;if(ex>0){const t=setTimeout(()=>{s.emit('expired');s.disconnect(true)},Math.min(ex-Date.now(),2e9));s.on('disconnect',()=>clearTimeout(t))}const me=()=>user(s.uid);s.join('u'+s.uid);s.emit('me',selfPub(me()));
  s.on('chats',cb=>cb([{...pub(me()),name:'پیام‌های ذخیره‌شده',verified:false,saved:true},...[...peersOf(s.uid)].map(i=>pub(user(i))).filter(Boolean)]));
  s.on('history',(peer,cb)=>{const g=user(peer);if(g&&g.kind&&!db.prepare('SELECT 1 FROM members WHERE gid=? AND uid=?').get(peer,s.uid))return cb([]);const q=g&&g.kind?db.prepare('SELECT m.*,u.name sname FROM msgs m JOIN users u ON u.id=m.a WHERE m.b=? ORDER BY m.id DESC LIMIT 200').all(peer):peer===CHANNEL?db.prepare('SELECT * FROM msgs WHERE a=? AND b=? ORDER BY id DESC LIMIT 200').all(CHANNEL,CHANNEL):db.prepare('SELECT * FROM msgs WHERE (a=? AND b=?) OR (a=? AND b=?) ORDER BY id DESC LIMIT 200').all(s.uid,peer,peer,s.uid);cb(q.reverse().map(m=>({...m,payload:m.payload&&JSON.parse(m.payload),rx:rx(m.id)})))});
  const deliver=(u,to,text,payload,cb)=>{const g=user(to);
